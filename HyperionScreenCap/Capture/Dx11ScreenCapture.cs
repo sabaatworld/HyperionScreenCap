@@ -13,8 +13,21 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
+
+
 namespace HyperionScreenCap
 {
+
+    static class MathExt
+    {
+        public static T Clamp<T>(this T val, T min, T max) where T : IComparable<T>
+        {
+            if (val.CompareTo(min) < 0) return min;
+            else if (val.CompareTo(max) > 0) return max;
+            else return val;
+        }
+    }
+
     class DX11ScreenCapture : IScreenCapture
     {
         private int _adapterIndex;
@@ -26,12 +39,21 @@ namespace HyperionScreenCap
         private Factory1 _factory;
         private Adapter _adapter;
         private Output _output;
-        private Output1 _output1;
+        private Output5 _output5;
         private SharpDX.Direct3D11.Device _device;
         private Texture2D _stagingTexture;
         private Texture2D _smallerTexture;
         private ShaderResourceView _smallerTextureView;
         private OutputDuplication _duplicatedOutput;
+        //private IDXGIFactory2 _factory;
+        //private IDXGIAdapter1 _adapter;
+        //private IDXGIOutput _output;
+        //private IDXGIOutput5 _output5;
+        //private ID3D11Device _device;
+        //private ID3D11Texture2D _stagingTexture;
+        //private ID3D11Texture2D _smallerTexture;
+        //private ID3D11ShaderResourceView _smallerTextureView;
+        //private IDXGIOutputDuplication _duplicatedOutput;
         private int _scalingFactorLog2;
         private int _width;
         private int _height;
@@ -40,6 +62,10 @@ namespace HyperionScreenCap
         private Stopwatch _captureTimer;
         private bool _desktopDuplicatorInvalid;
         private bool _disposed;
+        //private static readonly FeatureLevel[] s_featureLevels = new[]
+        //{
+            //FeatureLevel.Level_11_0
+        //};
 
         public int CaptureWidth { get; private set; }
         public int CaptureHeight { get; private set; }
@@ -78,6 +104,48 @@ namespace HyperionScreenCap
 
         public void Initialize()
         {
+
+            // Create DXGI Factory1
+            _factory = new Factory1();
+            _adapter = _factory.GetAdapter1(_adapterIndex);
+
+            // Create device from Adapter
+            _device = new SharpDX.Direct3D11.Device(_adapter);
+
+            // Get DXGI.Output
+            _output = _adapter.GetOutput(_monitorIndex);
+            _output5 = _output.QueryInterface<Output5>();
+
+            // Width/Height of desktop to capture
+            var desktopBounds = _output.Description.DesktopBounds;
+            _width = desktopBounds.Right - desktopBounds.Left;
+            _height = desktopBounds.Bottom - desktopBounds.Top;
+
+            CaptureWidth = _width / _scalingFactor;
+            CaptureHeight = _height / _scalingFactor;
+            
+            // Initialize duplicator so we can see what the output format is
+            InitDesktopDuplicator();
+
+
+            _minCaptureTime = 1000 / _maxFps;
+            _captureTimer = new Stopwatch();
+            _disposed = false;
+        }
+
+        private void InitDesktopDuplicator()
+        {
+            // We're potentially reinitializing the duplicator, which could change output format
+            // So make sure we reinitialize our textures
+            _stagingTexture?.Dispose();
+            _smallerTexture?.Dispose();
+            _smallerTextureView?.Dispose();
+
+            // Duplicate the output
+            Format[] DesktopFormats = {  Format.R16G16B16A16_Float, Format.B8G8R8A8_UNorm, Format.R10G10B10A2_UNorm};
+            _duplicatedOutput = _output5.DuplicateOutput1(_device, 0, DesktopFormats.Count(), DesktopFormats);
+
+            // Calculate miplevels
             int mipLevels;
             if ( _scalingFactor == 1 )
                 mipLevels = 1;
@@ -91,31 +159,12 @@ namespace HyperionScreenCap
             else
                 throw new Exception("Invalid scaling factor. Allowed valued are 1, 2, 4, etc.");
 
-            // Create DXGI Factory1
-            _factory = new Factory1();
-            _adapter = _factory.GetAdapter1(_adapterIndex);
-
-            // Create device from Adapter
-            _device = new SharpDX.Direct3D11.Device(_adapter);
-
-            // Get DXGI.Output
-            _output = _adapter.GetOutput(_monitorIndex);
-            _output1 = _output.QueryInterface<Output1>();
-
-            // Width/Height of desktop to capture
-            var desktopBounds = _output.Description.DesktopBounds;
-            _width = desktopBounds.Right - desktopBounds.Left;
-            _height = desktopBounds.Bottom - desktopBounds.Top;
-
-            CaptureWidth = _width / _scalingFactor;
-            CaptureHeight = _height / _scalingFactor;
-
             // Create Staging texture CPU-accessible
             var stagingTextureDesc = new Texture2DDescription
             {
                 CpuAccessFlags = CpuAccessFlags.Read,
                 BindFlags = BindFlags.None,
-                Format = Format.B8G8R8A8_UNorm,
+                Format = _duplicatedOutput.Description.ModeDescription.Format,
                 Width = CaptureWidth,
                 Height = CaptureHeight,
                 OptionFlags = ResourceOptionFlags.None,
@@ -131,7 +180,7 @@ namespace HyperionScreenCap
             {
                 CpuAccessFlags = CpuAccessFlags.None,
                 BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
-                Format = Format.B8G8R8A8_UNorm,
+                Format = _duplicatedOutput.Description.ModeDescription.Format,
                 Width = _width,
                 Height = _height,
                 OptionFlags = ResourceOptionFlags.GenerateMipMaps,
@@ -142,18 +191,6 @@ namespace HyperionScreenCap
             };
             _smallerTexture = new Texture2D(_device, smallerTextureDesc);
             _smallerTextureView = new ShaderResourceView(_device, _smallerTexture);
-
-            _minCaptureTime = 1000 / _maxFps;
-            _captureTimer = new Stopwatch();
-            _disposed = false;
-
-            InitDesktopDuplicator();
-        }
-
-        private void InitDesktopDuplicator()
-        {
-            // Duplicate the output
-            _duplicatedOutput = _output1.DuplicateOutput(_device);
 
             _desktopDuplicatorInvalid = false;
         }
@@ -221,7 +258,7 @@ namespace HyperionScreenCap
 
                 // Get the desktop capture texture
                 var mapSource = _device.ImmediateContext.MapSubresource(_stagingTexture, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
-                _lastCapturedFrame = ToRGBArray(mapSource);
+                _lastCapturedFrame = ToRGBArray(mapSource, _stagingTexture.Description.Format);
                 return _lastCapturedFrame;
             }
             finally
@@ -234,42 +271,132 @@ namespace HyperionScreenCap
             }
         }
 
+        public static float Parse16BitFloat(byte Hi, byte Lo)
+        {
+            // From https://stackoverflow.com/questions/6162651/half-precision-floating-point-in-java/6162687#6162687
+
+            int fullFloat = ((Hi << 8) | Lo);
+            int mant = fullFloat & 0x03ff;            // 10 bits mantissa
+            int exp =  fullFloat & 0x7c00;            // 5 bits exponent
+            if( exp == 0x7c00 )                   // NaN/Inf
+                exp = 0x3fc00;                    // -> NaN/Inf
+            else if( exp != 0 )                   // normalized value
+            {
+                exp += 0x1c000;                   // exp - 15 + 127
+                if( mant == 0 && exp > 0x1c400 )  // smooth transition
+                    return BitConverter.ToSingle(BitConverter.GetBytes( ( fullFloat & 0x8000 ) << 16
+                                                    | exp << 13 | 0x3ff ), 0);
+            }
+            else if( mant != 0 )                  // && exp==0 -> subnormal
+            {
+                exp = 0x1c400;                    // make it normal
+                do {
+                    mant <<= 1;                   // mantissa * 2
+                    exp -= 0x400;                 // decrease exp by 1
+                } while( ( mant & 0x400 ) == 0 ); // while not normal
+                mant &= 0x3ff;                    // discard subnormal bit
+            }                                     // else +/-0 -> +/-0
+            return BitConverter.ToSingle(BitConverter.GetBytes(          // combine all parts
+                ( fullFloat & 0x8000 ) << 16          // sign  << ( 31 - 15 )
+                | ( exp | mant ) << 13 ), 0);         // value << ( 23 - 10 )
+        }
         /// <summary>
         /// Reads from the memory locations pointed to by the DataBox and saves it into a byte array
         /// ignoring the alpha component of each pixel.
         /// </summary>
         /// <param name="mapSource"></param>
         /// <returns></returns>
-        private byte[] ToRGBArray(DataBox mapSource)
+        private byte[] ToRGBArray(DataBox mapSource, Format format)
         {
-            var sourcePtr = mapSource.DataPointer;
             byte[] bytes = new byte[CaptureWidth * 3 * CaptureHeight];
             int byteIndex = 0;
-            for ( int y = 0; y < CaptureHeight; y++ )
-            {
-                Int32[] rowData = new Int32[CaptureWidth];
-                Marshal.Copy(sourcePtr, rowData, 0, CaptureWidth);
 
-                foreach ( Int32 pixelData in rowData )
+            if (format == Format.R16G16B16A16_Float)
+            {
+                unsafe
                 {
-                    byte[] values = BitConverter.GetBytes(pixelData);
-                    if ( BitConverter.IsLittleEndian )
+                    byte* ptr = (byte*)mapSource.DataPointer;
+                    byte* rowptr = ptr;
+                    for (int y = 0; y < CaptureHeight; y++)
                     {
-                        // Byte order : bgra
-                        bytes[byteIndex++] = values[2];
-                        bytes[byteIndex++] = values[1];
-                        bytes[byteIndex++] = values[0];
-                    }
-                    else
-                    {
-                        // Byte order : argb
-                        bytes[byteIndex++] = values[1];
-                        bytes[byteIndex++] = values[2];
-                        bytes[byteIndex++] = values[3];
+                        byte* pixelptr = rowptr;
+                        for (int x = 0; x < CaptureWidth; x++)
+                        {
+                            for (int comp = 0; comp < 3; comp++)
+                            {
+                                byte lo = *pixelptr++;
+                                byte hi = *pixelptr++;
+
+                                // No idea why these values range from 4.6 to 0 instead of 1 to 0
+                                // f(x) = sqrt(x/4.6) seems to approximate what the values should be.
+                                bytes[byteIndex++] = (byte)(MathExt.Clamp(Math.Sqrt(Parse16BitFloat(hi, lo) / 4.6), 0, 1) * 255);
+                            }
+                            pixelptr += 2; //skip alpha
+                        }
+                        rowptr += mapSource.RowPitch;
                     }
                 }
+            }
+            else if (format == Format.B8G8R8A8_UNorm)
+            {
+                IntPtr sourcePtr = mapSource.DataPointer;
 
-                sourcePtr = IntPtr.Add(sourcePtr, mapSource.RowPitch);
+                for ( int y = 0; y < CaptureHeight; y++ )
+                {
+                    Int32[] rowData = new Int32[CaptureWidth];
+                    Marshal.Copy(sourcePtr, rowData, 0, CaptureWidth);
+
+                    foreach ( Int32 pixelData in rowData )
+                    {
+                        byte[] values = BitConverter.GetBytes(pixelData);
+                        if ( BitConverter.IsLittleEndian )
+                        {
+                            // Byte order : bgra
+                            bytes[byteIndex++] = values[2];
+                            bytes[byteIndex++] = values[1];
+                            bytes[byteIndex++] = values[0];
+                        }
+                        else
+                        {
+                            // Byte order : argb
+                            bytes[byteIndex++] = values[1];
+                            bytes[byteIndex++] = values[2];
+                            bytes[byteIndex++] = values[3];
+                        }
+                    }
+
+                    sourcePtr = IntPtr.Add(sourcePtr, mapSource.RowPitch);
+                }
+            }
+            else if (format == Format.R10G10B10A2_UNorm)
+            {
+                IntPtr sourcePtr = mapSource.DataPointer;
+
+                for ( int y = 0; y < CaptureHeight; y++ )
+                {
+                    Int32[] rowData = new Int32[CaptureWidth];
+                    Marshal.Copy(sourcePtr, rowData, 0, CaptureWidth);
+
+                    // From http://threadlocalmutex.com/?page_id=60, 10bit to 8bit conversion: (x * 1021 + 2048) >> 12
+                    Func<Int32, byte> convert10bitTo8bit = (x) => (byte)MathExt.Clamp((x * 1021 + 2048) >> 12, 0, 255);
+
+                    foreach ( Int32 pixelData in rowData )
+                    {
+                        Int32 r = pixelData & 0x3FF;
+                        Int32 g = (pixelData >> 10) & 0x3FF;
+                        Int32 b = (pixelData >> 20) & 0x3FF;
+
+                        bytes[byteIndex++] = convert10bitTo8bit(r);
+                        bytes[byteIndex++] = convert10bitTo8bit(g);
+                        bytes[byteIndex++] = convert10bitTo8bit(b);
+                    }
+
+                    sourcePtr = IntPtr.Add(sourcePtr, mapSource.RowPitch);
+                }
+            }
+            else
+            {
+                throw new NotImplementedException($"Texture format {format.ToString()} is not supported.");
             }
             return bytes;
         }
@@ -286,7 +413,7 @@ namespace HyperionScreenCap
         public void Dispose()
         {
             _duplicatedOutput?.Dispose();
-            _output1?.Dispose();
+            _output5?.Dispose();
             _output?.Dispose();
             _stagingTexture?.Dispose();
             _smallerTexture?.Dispose();
