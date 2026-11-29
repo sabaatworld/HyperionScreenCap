@@ -13,6 +13,12 @@ namespace HyperionScreenCap.Networking
             prioritySet = false;
         }
 
+        protected override void OnConnected()
+        {
+            // The priority registration is per connection: it must be sent again after a reconnection
+            prioritySet = false;
+        }
+
         protected override void SendImageDataMessage(byte[] pixeldata, int width, int height)
         {
             if (!prioritySet)

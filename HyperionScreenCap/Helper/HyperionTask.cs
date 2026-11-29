@@ -9,55 +9,80 @@ using System.Threading;
 
 namespace HyperionScreenCap.Helper
 {
-    class HyperionTask // TODO: Remove notifications from here
+    /// <summary>
+    /// Captures one monitor and sends it to one or more Hyperion servers.
+    /// The capture loop never gives up on its own: capture and connection failures are retried
+    /// with an increasing delay until capture is disabled.
+    /// </summary>
+    class HyperionTask
     {
         private static readonly ILog LOG = LogManager.GetLogger(typeof(HyperionTask));
 
-        private HyperionTaskConfiguration _configuration;
-        private NotificationUtils _notificationUtils;
+        private readonly HyperionTaskConfiguration _configuration;
+        private readonly NotificationUtils _notificationUtils;
 
         private IScreenCapture _screenCapture;
-        private List<HyperionClient> _hyperionClients;
-        public bool CaptureEnabled { get; private set; }
+        private readonly List<HyperionClient> _hyperionClients;
+        private volatile bool _captureEnabled;
+        private volatile bool _reinitRequested;
         private Thread _captureThread;
+
+        public bool CaptureEnabled { get { return _captureEnabled; } }
 
         public HyperionTask(HyperionTaskConfiguration configuration, NotificationUtils notificationUtils)
         {
-            this._configuration = configuration;
-            this._notificationUtils = notificationUtils;
-            this._hyperionClients = new List<HyperionClient>();
+            _configuration = configuration;
+            _notificationUtils = notificationUtils;
+            _hyperionClients = new List<HyperionClient>();
         }
 
-        private void InitScreenCapture()
+        /// <summary>
+        /// Asks the capture thread to recreate the screen capture, e.g. after a display configuration change.
+        /// </summary>
+        public void RequestReinit()
         {
-            if ( _screenCapture != null && !_screenCapture.IsDisposed() )
-            {
-                // Screen capture already initialized. Ignoring request.
+            LOG.Info($"{this}: Screen capture re-initialization requested");
+            _reinitRequested = true;
+        }
+
+        private void EnsureScreenCapture()
+        {
+            if ( _screenCapture == null )
+                _screenCapture = InstantiateScreenCapture();
+
+            if ( !_screenCapture.IsDisposed() )
                 return;
-            }
+
             try
             {
                 LOG.Info($"{this}: Initializing screen capture");
                 _screenCapture.Initialize();
                 LOG.Info($"{this}: Screen capture initialized");
             }
-            catch ( Exception ex )
+            catch ( Exception )
             {
-                _screenCapture?.Dispose();
-                throw new Exception("Failed to initialize screen capture: " + ex.Message, ex);
+                _screenCapture.Dispose();
+                throw;
             }
         }
 
-        private String GetHyperionInitFailedMsg(HyperionClient hyperionClient)
+        private void DisposeScreenCapture()
         {
-            return $"Failed to connect to Hyperion server using {hyperionClient}";
+            try
+            {
+                _screenCapture?.Dispose();
+            }
+            catch ( Exception ex )
+            {
+                LOG.Warn($"{this}: Error while disposing screen capture", ex);
+            }
         }
 
         private void InstantiateHyperionClients()
         {
             foreach ( HyperionServer server in _configuration.HyperionServers )
             {
-                switch (server.Protocol)
+                switch ( server.Protocol )
                 {
                     case HyperionServerProtocol.PROTOCOL_BUFFERS:
                         _hyperionClients.Add(new ProtoClient(server.Host, server.Port, server.Priority, server.MessageDuration));
@@ -70,136 +95,187 @@ namespace HyperionScreenCap.Helper
                     default:
                         throw new NotImplementedException($"Hyperion server protocol {server.Protocol} is not supported yet");
                 }
-                
             }
         }
 
-        private void InstantiateScreenCapture()
+        private IScreenCapture InstantiateScreenCapture()
         {
             switch ( _configuration.CaptureMethod )
             {
                 case CaptureMethod.DX9:
-                    _screenCapture = new DX9ScreenCapture(_configuration.Dx9MonitorIndex, _configuration.Dx9CaptureWidth, _configuration.Dx9CaptureHeight,
+                    return new DX9ScreenCapture(_configuration.Dx9MonitorIndex, _configuration.Dx9CaptureWidth, _configuration.Dx9CaptureHeight,
                         _configuration.Dx9CaptureInterval);
-                    break;
 
                 case CaptureMethod.DX11:
-                    _screenCapture = new DX11ScreenCapture(_configuration.Dx11AdapterIndex, _configuration.Dx11MonitorIndex, _configuration.Dx11ImageScalingFactor,
-                        _configuration.Dx11MaxFps, _configuration.Dx11FrameCaptureTimeout);
-                    break;
+                    return new DX11ScreenCapture(_configuration.Dx11AdapterIndex, _configuration.Dx11MonitorIndex, _configuration.Dx11MonitorDevicePath,
+                        _configuration.Dx11ImageScalingFactor, _configuration.Dx11MaxFps, _configuration.Dx11FrameCaptureTimeout);
 
                 default:
                     throw new NotImplementedException($"The capture method {_configuration.CaptureMethod} is not supported yet");
             }
         }
 
-        private void DisposeHyperionClients()
+        private void DisconnectHyperionClients()
         {
             foreach ( HyperionClient hyperionClient in _hyperionClients )
             {
-                hyperionClient?.Dispose();
+                try
+                {
+                    hyperionClient.Dispose();
+                }
+                catch ( Exception ex )
+                {
+                    LOG.Warn($"{this}: Error while disconnecting {hyperionClient}", ex);
+                }
             }
         }
 
-        private void ConnectHyperionClients()
+        /// <summary>
+        /// Connects the clients that are not connected yet. Each server is handled independently:
+        /// one server being down does not stop the others.
+        /// </summary>
+        /// <returns>true if at least one server is connected</returns>
+        private bool ConnectHyperionClients()
         {
+            bool anyConnected = false;
             foreach ( HyperionClient hyperionClient in _hyperionClients )
             {
-                if ( hyperionClient.IsConnected() )
+                if ( !hyperionClient.IsConnected() && hyperionClient.CanAttemptConnect() )
                 {
-                    // Hyperion client already initialized. Ignoring request.
-                    return;
-                }
-                try
-                {
-                    LOG.Info($"{this}: Connecting {hyperionClient}");
-                    hyperionClient?.Dispose();
-                    // TODO: check for memory leak in each of the Hyperion Clients
-                    hyperionClient.Connect();
-                    // Double checking since sometimes exceptions are not thrown even if connection fails
-                    if ( hyperionClient.IsConnected() )
+                    try
                     {
+                        LOG.Info($"{this}: Connecting {hyperionClient}");
+                        hyperionClient.Connect();
                         LOG.Info($"{this}: {hyperionClient} connected");
                         _notificationUtils.Info($"Connected to Hyperion server using {hyperionClient}!");
                     }
-                    else
-                        throw new Exception(GetHyperionInitFailedMsg(hyperionClient));
+                    catch ( Exception ex )
+                    {
+                        LOG.Warn($"{this}: Failed to connect {hyperionClient} (attempt {hyperionClient.ConsecutiveFailures}): {ex.Message}");
+                        if ( hyperionClient.ConsecutiveFailures == AppConstants.NOTIFY_AFTER_FAILURES )
+                            _notificationUtils.Error($"Failed to connect to Hyperion server using {hyperionClient}. Retrying in the background.");
+                    }
+                }
+                if ( hyperionClient.IsConnected() )
+                    anyConnected = true;
+            }
+            return anyConnected;
+        }
+
+        private void TransmitFrame(byte[] imageData)
+        {
+            int width = _screenCapture.CaptureWidth;
+            int height = _screenCapture.CaptureHeight;
+            foreach ( HyperionClient hyperionClient in _hyperionClients )
+            {
+                if ( !hyperionClient.IsConnected() )
+                    continue;
+                try
+                {
+                    hyperionClient.SendImageData(imageData, width, height);
                 }
                 catch ( Exception ex )
                 {
-                    throw new Exception(GetHyperionInitFailedMsg(hyperionClient), ex);
+                    LOG.Warn($"{this}: Error while sending image to {hyperionClient}, will reconnect: {ex.Message}");
                 }
             }
+
+            // Uncomment the following to enable debugging
+            // MiscUtils.SaveRGBArrayToImageFile(imageData, width, height, AppConstants.DEBUG_IMAGE_FILE_NAME);
         }
 
-        private void TransmitNextFrame()
+        private void CaptureLoop()
         {
-            foreach ( HyperionClient hyperionClient in _hyperionClients )
+            InstantiateHyperionClients();
+            int captureFailures = 0;
+            bool failureNotified = false;
+
+            while ( _captureEnabled )
             {
                 try
                 {
+                    if ( _reinitRequested )
+                    {
+                        _reinitRequested = false;
+                        DisposeScreenCapture();
+                    }
+
+                    if ( !ConnectHyperionClients() )
+                    {
+                        // No server reachable: don't capture for nothing
+                        InterruptibleSleep(AppConstants.NO_SERVER_POLL_INTERVAL_MILLIS);
+                        continue;
+                    }
+
+                    EnsureScreenCapture();
                     byte[] imageData = _screenCapture.Capture();
-                    hyperionClient.SendImageData(imageData, _screenCapture.CaptureWidth, _screenCapture.CaptureHeight);
-
-                    // Uncomment the following to enable debugging
-                    // MiscUtils.SaveRGBArrayToImageFile(imageData, _screenCapture.CaptureWidth, _screenCapture.CaptureHeight, AppConstants.DEBUG_IMAGE_FILE_NAME);
-                }
-                catch ( Exception ex )
-                {
-                    throw new Exception("Error occured while sending image to server: " + ex.Message, ex);
-                }
-            }
-        }
-
-        private void StartCapture()
-        {
-            InstantiateScreenCapture();
-            InstantiateHyperionClients();
-            int captureAttempt = 1;
-            while ( CaptureEnabled )
-            {
-                try // This block will help retry capture before giving up
-                {
-                    InitScreenCapture();
-                    ConnectHyperionClients();
-                    TransmitNextFrame();
+                    if ( imageData != null )
+                        TransmitFrame(imageData);
                     _screenCapture.DelayNextCapture();
-                    captureAttempt = 1; // Reset attempt count
+
+                    if ( captureFailures > 0 )
+                    {
+                        LOG.Info($"{this}: Screen capture recovered after {captureFailures} failure(s)");
+                        if ( failureNotified )
+                            _notificationUtils.Info("Screen capture resumed");
+                        captureFailures = 0;
+                        failureNotified = false;
+                    }
                 }
                 catch ( Exception ex )
                 {
-                    LOG.Error($"{this}: Exception in screen capture attempt: {captureAttempt}", ex);
-                    if ( captureAttempt > AppConstants.REINIT_CAPTURE_AFTER_ATTEMPTS )
-                    {
-                        // After a few attempt, try disposing screen capture object as well
-                        _screenCapture?.Dispose();
-                        LOG.Info($"{this}: Will re-initialize screen capture on retry");
-                    }
-                    if ( ++captureAttempt == AppConstants.MAX_CAPTURE_ATTEMPTS )
-                    {
-                        LOG.Error($"{this}: Max screen capture attempts reached. Giving up.");
-                        _notificationUtils.Error(ex.Message);
-                        CaptureEnabled = false;
-                    }
+                    captureFailures++;
+                    if ( ex is CaptureReinitRequiredException )
+                        LOG.Info($"{this}: Screen capture must be re-initialized (failure {captureFailures}): {ex.Message}");
                     else
+                        LOG.Error($"{this}: Exception in screen capture (failure {captureFailures})", ex);
+
+                    // Unknown errors may come from a broken capture object as well: recreate it
+                    DisposeScreenCapture();
+
+                    if ( captureFailures == AppConstants.NOTIFY_AFTER_FAILURES )
                     {
-                        LOG.Info($"{this}: Waiting before next screen capture attempt");
-                        Thread.Sleep(AppConstants.CAPTURE_FAILED_COOLDOWN_MILLIS);
+                        _notificationUtils.Error($"Screen capture interrupted: {ex.Message}. Retrying in the background.");
+                        failureNotified = true;
                     }
+
+                    int exponent = Math.Min(captureFailures - 1, 5);
+                    int delay = Math.Min(AppConstants.CAPTURE_RETRY_MAX_DELAY_MILLIS, AppConstants.CAPTURE_RETRY_BASE_DELAY_MILLIS << exponent);
+                    InterruptibleSleep(delay);
                 }
             }
         }
 
-        private void TryStartCapture()
+        /// <summary>
+        /// Sleeps while staying responsive to stop and re-initialization requests.
+        /// </summary>
+        private void InterruptibleSleep(int millis)
         {
-            try // Properly dispose everything object when turning off capture
+            const int step = 50;
+            int remaining = millis;
+            while ( remaining > 0 && _captureEnabled && !_reinitRequested )
             {
-                StartCapture();
+                Thread.Sleep(Math.Min(step, remaining));
+                remaining -= step;
+            }
+        }
+
+        private void RunCapture()
+        {
+            try
+            {
+                CaptureLoop();
+            }
+            catch ( Exception ex )
+            {
+                LOG.Error($"{this}: Unexpected error, capture stopped", ex);
+                _notificationUtils.Error($"Screen capture stopped: {ex.Message}");
+                _captureEnabled = false;
             }
             finally
             {
-                _screenCapture?.Dispose();
-                DisposeHyperionClients();
+                DisposeScreenCapture();
+                DisconnectHyperionClients();
             }
             LOG.Info($"{this}: Screen Capture finished");
         }
@@ -207,15 +283,24 @@ namespace HyperionScreenCap.Helper
         public void EnableCapture()
         {
             LOG.Info($"{this}: Enabling screen capture");
-            CaptureEnabled = true;
-            _captureThread = new Thread(TryStartCapture) { IsBackground = true };
+            _captureEnabled = true;
+            _captureThread = new Thread(RunCapture) { IsBackground = true, Name = $"Capture {_configuration.Id}" };
             _captureThread.Start();
         }
 
         public void DisableCapture()
         {
             LOG.Info($"{this}: Disabling screen capture");
-            CaptureEnabled = false;
+            _captureEnabled = false;
+        }
+
+        /// <summary>
+        /// Waits for the capture thread to release the screen and the connections.
+        /// </summary>
+        public bool WaitForStop(int timeoutMillis)
+        {
+            Thread thread = _captureThread;
+            return thread == null || thread.Join(Math.Max(0, timeoutMillis));
         }
 
         public override String ToString()

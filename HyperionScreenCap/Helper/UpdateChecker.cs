@@ -12,7 +12,7 @@ namespace HyperionScreenCap.Helper
     class UpdateChecker
     {
         private const string GITHUB_API_BASE_URL = "https://api.github.com";
-        private const string GITHUB_LATEST_RELEASE_GET_URL = "repos/sabaatworld/HyperionScreenCap/releases/latest";
+        private const string GITHUB_LATEST_RELEASE_GET_URL = "repos/Dranlion/HyperionScreenCap/releases/latest";
         private const string TAG_NAME_PREFIX = "v";
 
         private static readonly ILog LOG = LogManager.GetLogger(typeof(UpdateChecker));

@@ -19,6 +19,15 @@ namespace HyperionScreenCap.Model
         public int Dx11ImageScalingFactor { get; set; }
         public int Dx11AdapterIndex { get; set; }
         public int Dx11MonitorIndex { get; set; }
+        /// <summary>
+        /// Stable Windows identity of the captured monitor. When set, it takes precedence over the
+        /// adapter and monitor indices, which can change after sleep or display changes.
+        /// </summary>
+        public String Dx11MonitorDevicePath { get; set; }
+        /// <summary>
+        /// Human readable name of the captured monitor, for display only.
+        /// </summary>
+        public String Dx11MonitorName { get; set; }
         public List<HyperionServer> HyperionServers { get; set; }
 
         public static HyperionTaskConfiguration BuildUsingLegacySettings()

@@ -13,14 +13,24 @@ namespace HyperionScreenCap.Networking
 
         public bool Initialized { get; private set; }
 
+        /// <summary>
+        /// Number of consecutive connection or send failures, used for the reconnection backoff.
+        /// </summary>
+        public int ConsecutiveFailures { get; private set; }
+
+        /// <summary>
+        /// No reconnection is attempted before this time.
+        /// </summary>
+        public DateTime NextConnectAttemptUtc { get; private set; } = DateTime.MinValue;
+
         protected string _host;
         protected int _port;
         protected int _priority;
         protected int _messageDuration;
 
-        private bool _initLock;
         private TcpClient _socket;
         protected Stream _stream;
+        private readonly byte[] _drainBuffer = new byte[4096];
 
         public HyperionClient(string host, int port, int priority, int messageDuration)
         {
@@ -30,51 +40,84 @@ namespace HyperionScreenCap.Networking
             _messageDuration = messageDuration;
         }
 
+        public bool CanAttemptConnect()
+        {
+            return DateTime.UtcNow >= NextConnectAttemptUtc;
+        }
+
         public void Connect()
         {
-            if ( _initLock || IsConnected() )
+            if ( IsConnected() )
             {
-                LOG.Info($"{this} already connected. Skipping request.");
                 return;
             }
-            _initLock = true;
-            LOG.Info($"{this} Init lock set");
+            Disconnect(false);
 
-            _socket = new TcpClient
+            var socket = new TcpClient
             {
                 SendTimeout = AppConstants.PROTO_CLIENT_SOCKET_TIMEOUT,
-                ReceiveTimeout = AppConstants.PROTO_CLIENT_SOCKET_TIMEOUT
+                ReceiveTimeout = AppConstants.PROTO_CLIENT_SOCKET_TIMEOUT,
+                NoDelay = true
             };
 
             try
             {
-                _socket.Connect(_host, _port);
-                _stream = _socket.GetStream();
+                // TcpClient.Connect can block for ~20 s when the host is unreachable (e.g. right after a wake up)
+                IAsyncResult connectResult = socket.BeginConnect(_host, _port, null, null);
+                if ( !connectResult.AsyncWaitHandle.WaitOne(AppConstants.HYPERION_CONNECT_TIMEOUT_MILLIS) )
+                    throw new TimeoutException($"Connection to {_host}:{_port} timed out");
+                socket.EndConnect(connectResult);
+
+                _socket = socket;
+                _stream = socket.GetStream();
+                Initialized = true;
+                OnConnected();
+                ConsecutiveFailures = 0;
+                NextConnectAttemptUtc = DateTime.MinValue;
             }
-            finally
+            catch
             {
-                _initLock = false;
-                LOG.Info($"{this} Init lock unset");
+                socket.Close();
+                _socket = null;
+                _stream = null;
+                Initialized = false;
+                RegisterFailure();
+                throw;
             }
-            Initialized = true;
         }
 
         public bool IsConnected()
         {
-            if ( _socket == null )
-            {
-                return false;
-            }
+            return _socket != null && _socket.Connected;
+        }
 
-            return _socket.Connected;
+        /// <summary>
+        /// Called after each successful connection, e.g. to register the priority again.
+        /// </summary>
+        protected virtual void OnConnected()
+        {
         }
 
         public void Dispose()
         {
+            Disconnect(true);
+        }
+
+        /// <summary>
+        /// Closes the connection. The priority is only cleared on a healthy connection: writing on a
+        /// broken socket would block until the send timeout.
+        /// </summary>
+        public void Disconnect(bool clearPriority)
+        {
+            if ( _socket == null )
+                return;
+
             LOG.Info($"Disconnecting {this}");
-            TryClearPriority(); // TODO : this can cause thread blocking issues
-            _stream?.Dispose();
-            _socket?.Close();
+            if ( clearPriority )
+                TryClearPriority();
+            try { _stream?.Dispose(); } catch { }
+            try { _socket?.Close(); } catch { }
+            _stream = null;
             _socket = null;
             Initialized = false;
             LOG.Info($"{this} disconnected");
@@ -82,7 +125,42 @@ namespace HyperionScreenCap.Networking
 
         public void SendImageData(byte[] pixeldata, int width, int height)
         {
-            if (IsConnected()) { SendImageDataMessage(pixeldata, width, height); };
+            if ( !IsConnected() )
+                return;
+            try
+            {
+                SendImageDataMessage(pixeldata, width, height);
+                DrainIncomingData();
+            }
+            catch
+            {
+                // The server went away (restart, sleep, network...): reconnect later
+                Disconnect(false);
+                RegisterFailure();
+                throw;
+            }
+        }
+
+        private void RegisterFailure()
+        {
+            ConsecutiveFailures++;
+            int exponent = Math.Min(ConsecutiveFailures - 1, 5);
+            int delay = Math.Min(AppConstants.HYPERION_RECONNECT_MAX_DELAY_MILLIS, AppConstants.HYPERION_RECONNECT_BASE_DELAY_MILLIS << exponent);
+            NextConnectAttemptUtc = DateTime.UtcNow.AddMilliseconds(delay);
+        }
+
+        /// <summary>
+        /// Hyperion answers some messages. Nobody reads the replies, so they are discarded to keep the
+        /// socket buffers from filling up during long sessions.
+        /// </summary>
+        private void DrainIncomingData()
+        {
+            while ( _socket != null && _socket.Available > 0 )
+            {
+                int toRead = Math.Min(_socket.Available, _drainBuffer.Length);
+                if ( _stream.Read(_drainBuffer, 0, toRead) <= 0 )
+                    break;
+            }
         }
 
         private void TryClearPriority()
@@ -90,9 +168,9 @@ namespace HyperionScreenCap.Networking
             try
             {
                 LOG.Info($"Clearing Hyperion priority for {this}");
-                if (IsConnected()) { SendClearPriorityMessage(); }
+                if ( IsConnected() ) { SendClearPriorityMessage(); }
                 Thread.Sleep(25);
-                if (IsConnected()) { SendClearPriorityMessage(); }
+                if ( IsConnected() ) { SendClearPriorityMessage(); }
                 LOG.Info($"Hyperion priority cleared for {this}");
             }
             catch ( Exception ex )
@@ -104,10 +182,10 @@ namespace HyperionScreenCap.Networking
         protected void sendMessageSize(int size)
         {
             var header = new byte[4];
-            header[0] = (byte)((size >> 24) & 0xFF);
-            header[1] = (byte)((size >> 16) & 0xFF);
-            header[2] = (byte)((size >> 8) & 0xFF);
-            header[3] = (byte)(size & 0xFF);
+            header[0] = (byte) ((size >> 24) & 0xFF);
+            header[1] = (byte) ((size >> 16) & 0xFF);
+            header[2] = (byte) ((size >> 8) & 0xFF);
+            header[3] = (byte) (size & 0xFF);
             _stream.Write(header, 0, header.Length);
         }
 

@@ -90,7 +90,9 @@ namespace HyperionScreenCap
             switch (taskConfiguration.CaptureMethod)
             {
                 case CaptureMethod.DX11:
-                   return $"DX11 Adap:{taskConfiguration.Dx11AdapterIndex} Mon:{taskConfiguration.Dx11MonitorIndex}";
+                    if ( !string.IsNullOrEmpty(taskConfiguration.Dx11MonitorDevicePath) )
+                        return $"DX11 {taskConfiguration.Dx11MonitorName ?? taskConfiguration.Dx11MonitorDevicePath}";
+                    return $"DX11 Adap:{taskConfiguration.Dx11AdapterIndex} Mon:{taskConfiguration.Dx11MonitorIndex}";
 
                 case CaptureMethod.DX9:
                     return $"DX9 Mon: {taskConfiguration.Dx9MonitorIndex}";

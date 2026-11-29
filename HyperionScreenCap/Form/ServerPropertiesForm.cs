@@ -1,6 +1,8 @@
-﻿using HyperionScreenCap.Model;
+﻿using HyperionScreenCap.Capture;
+using HyperionScreenCap.Model;
 using log4net;
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Windows.Forms;
 
@@ -13,6 +15,23 @@ namespace HyperionScreenCap
         public HyperionTaskConfiguration TaskConfiguration { get; private set; }
         public bool SaveRequested { get; private set; }
         private HyperionServer _defaultServerConfiguration;
+        private ComboBox cbDx11Monitor;
+
+        /// <summary>
+        /// Item of the monitor picker. A null device path means "use the indices".
+        /// </summary>
+        private class MonitorChoice
+        {
+            public string DevicePath;
+            public string Name;
+            public MonitorInfo Monitor;
+            public string Label;
+
+            public override string ToString()
+            {
+                return Label;
+            }
+        }
 
         public ServerPropertiesForm(HyperionTaskConfiguration taskConfiguration)
         {
@@ -23,6 +42,7 @@ namespace HyperionScreenCap
             var protocolColumn = (DataGridViewComboBoxColumn) this.dgHyperionAddress.Columns.GetFirstColumn(DataGridViewElementStates.Visible);
             protocolColumn.DataSource = Enum.GetValues(typeof(HyperionServerProtocol));
             protocolColumn.ValueType = typeof(HyperionServerProtocol);
+            AddMonitorPicker();
             InitFormFields();
         }
 
@@ -45,8 +65,107 @@ namespace HyperionScreenCap
             dgHyperionAddress.DataSource = hyperionServersDataSource;
         }
 
+        private void AddMonitorPicker()
+        {
+            var label = new Label
+            {
+                Text = "Monitor (recommended)",
+                Anchor = AnchorStyles.Left,
+                AutoSize = true,
+                Margin = new Padding(1, 0, 1, 0)
+            };
+            cbDx11Monitor = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Anchor = AnchorStyles.Left | AnchorStyles.Right,
+                Margin = new Padding(4, 4, 4, 4),
+                DropDownWidth = 520,
+                Name = "cbDx11Monitor"
+            };
+            tblDx11Values.Controls.Add(label, 0, 5);
+            tblDx11Values.Controls.Add(cbDx11Monitor, 1, 5);
+
+            cbDx11Monitor.Items.Add(new MonitorChoice { Label = "(Use adapter and monitor indices)" });
+            MonitorChoice selected = (MonitorChoice) cbDx11Monitor.Items[0];
+            bool configuredMonitorFound = false;
+            try
+            {
+                foreach ( MonitorInfo monitor in DisplayInfo.EnumerateMonitors() )
+                {
+                    if ( string.IsNullOrEmpty(monitor.DevicePath) )
+                        continue;
+                    var choice = new MonitorChoice
+                    {
+                        DevicePath = monitor.DevicePath,
+                        Name = monitor.DisplayName,
+                        Monitor = monitor,
+                        Label = monitor.DisplayName
+                    };
+                    cbDx11Monitor.Items.Add(choice);
+                    if ( string.Equals(monitor.DevicePath, TaskConfiguration.Dx11MonitorDevicePath, StringComparison.OrdinalIgnoreCase) )
+                    {
+                        selected = choice;
+                        configuredMonitorFound = true;
+                    }
+                }
+            }
+            catch ( Exception ex )
+            {
+                LOG.Error("Failed to list monitors", ex);
+            }
+
+            // Keep the configured monitor even if it is currently disconnected
+            if ( !string.IsNullOrEmpty(TaskConfiguration.Dx11MonitorDevicePath) && !configuredMonitorFound )
+            {
+                selected = new MonitorChoice
+                {
+                    DevicePath = TaskConfiguration.Dx11MonitorDevicePath,
+                    Name = TaskConfiguration.Dx11MonitorName,
+                    Label = $"{TaskConfiguration.Dx11MonitorName ?? TaskConfiguration.Dx11MonitorDevicePath} (not connected)"
+                };
+                cbDx11Monitor.Items.Add(selected);
+            }
+
+            cbDx11Monitor.SelectedItem = selected;
+            cbDx11Monitor.SelectedIndexChanged += cbDx11Monitor_SelectedIndexChanged;
+        }
+
+        private MonitorChoice GetSelectedMonitorChoice()
+        {
+            return cbDx11Monitor?.SelectedItem as MonitorChoice;
+        }
+
+        private void cbDx11Monitor_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            MonitorChoice choice = GetSelectedMonitorChoice();
+            if ( choice?.Monitor != null )
+            {
+                // Keep the indices in sync, they are used as a fallback
+                SelectValueFromComboBox(cbDx11AdapterIndex, choice.Monitor.AdapterIndex);
+                SelectValueFromComboBox(cbDx11MonitorIndex, choice.Monitor.MonitorIndex);
+            }
+            UpdateIndexFieldsState();
+        }
+
+        /// <summary>
+        /// The indices are only editable when no monitor is picked.
+        /// </summary>
+        private void UpdateIndexFieldsState()
+        {
+            if ( cbDx11Monitor == null )
+                return;
+            bool dx11 = rbcmDx11.Checked;
+            bool monitorPicked = !string.IsNullOrEmpty(GetSelectedMonitorChoice()?.DevicePath);
+            cbDx11Monitor.Enabled = dx11;
+            cbDx11AdapterIndex.Enabled = dx11 && !monitorPicked;
+            cbDx11MonitorIndex.Enabled = dx11 && !monitorPicked;
+        }
+
         private void SaveFormFields()
         {
+            MonitorChoice monitorChoice = GetSelectedMonitorChoice();
+            TaskConfiguration.Dx11MonitorDevicePath = monitorChoice?.DevicePath;
+            TaskConfiguration.Dx11MonitorName = monitorChoice?.DevicePath == null ? null : monitorChoice.Name;
             TaskConfiguration.CaptureMethod = rbcmDx11.Checked ? CaptureMethod.DX11 : CaptureMethod.DX9;
             TaskConfiguration.Dx11AdapterIndex = int.Parse(cbDx11AdapterIndex.SelectedItem.ToString());
             TaskConfiguration.Dx11MonitorIndex = int.Parse(cbDx11MonitorIndex.SelectedItem.ToString());
@@ -92,6 +211,7 @@ namespace HyperionScreenCap
                 default:
                     throw new NotImplementedException($"The capture method {captureMethod} is not supported");
             }
+            UpdateIndexFieldsState();
         }
 
         private static void SelectValueFromComboBox(ComboBox comboBox, Object value)

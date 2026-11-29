@@ -6,19 +6,44 @@ namespace HyperionScreenCap.Config
     class AppConstants
     {
         /// <summary>
-        /// Maximum number of consecutive screen capture attempts before giving up and disabling screen capture.
+        /// Initial delay before retrying a failed screen capture. Doubled on each failure.
         /// </summary>
-        public const int MAX_CAPTURE_ATTEMPTS = 45;
+        public const int CAPTURE_RETRY_BASE_DELAY_MILLIS = 250;
 
         /// <summary>
-        /// Number of screen capture failure attemps after which screen capture should be re-initialized.
+        /// Maximum delay between two screen capture attempts after failures.
         /// </summary>
-        public const int REINIT_CAPTURE_AFTER_ATTEMPTS = 15;
+        public const int CAPTURE_RETRY_MAX_DELAY_MILLIS = 5000;
 
         /// <summary>
-        /// Amount of time to wait before attempting screen capture after a failure.
+        /// Number of consecutive failures after which the user is notified (once).
         /// </summary>
-        public const int CAPTURE_FAILED_COOLDOWN_MILLIS = 1000;
+        public const int NOTIFY_AFTER_FAILURES = 5;
+
+        /// <summary>
+        /// Interval between checks when no Hyperion server is reachable.
+        /// </summary>
+        public const int NO_SERVER_POLL_INTERVAL_MILLIS = 250;
+
+        /// <summary>
+        /// Maximum time to wait for the capture threads to stop.
+        /// </summary>
+        public const int CAPTURE_STOP_TIMEOUT_MILLIS = 5000;
+
+        /// <summary>
+        /// Maximum time allowed to open a connection to a Hyperion server.
+        /// </summary>
+        public const int HYPERION_CONNECT_TIMEOUT_MILLIS = 2500;
+
+        /// <summary>
+        /// Initial delay before reconnecting to a Hyperion server. Doubled on each failure.
+        /// </summary>
+        public const int HYPERION_RECONNECT_BASE_DELAY_MILLIS = 500;
+
+        /// <summary>
+        /// Maximum delay between two reconnection attempts to a Hyperion server.
+        /// </summary>
+        public const int HYPERION_RECONNECT_MAX_DELAY_MILLIS = 10000;
 
         /// <summary>
         /// Amount of time to wait before resuming screen capture.

@@ -16,12 +16,30 @@ namespace HyperionScreenCap
         #region Variables
 
         private static readonly int WM_QUERYENDSESSION = 0x11;
+        private const int WM_POWERBROADCAST = 0x0218;
+        private const int PBT_POWERSETTINGCHANGE = 0x8013;
+        private const int DEVICE_NOTIFY_WINDOW_HANDLE = 0x0;
+        private static Guid GUID_CONSOLE_DISPLAY_STATE = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
         private static readonly ILog LOG = LogManager.GetLogger(typeof(MainForm));
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool ShutdownBlockReasonCreate(IntPtr hWnd, [MarshalAs(UnmanagedType.LPWStr)] string reason);
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, int flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct POWERBROADCAST_SETTING
+        {
+            public Guid PowerSetting;
+            public uint DataLength;
+            public uint Data;
+        }
+
+        private IntPtr _displayStateNotification = IntPtr.Zero;
 
         private ApiServer _apiServer;
         private NotifyIcon _trayIcon;
@@ -29,8 +47,8 @@ namespace HyperionScreenCap
 
         private Thread _uiThread;
         private bool _initLock = false;
-        private bool _captureSuspended = false;
-        private bool _captureToggleInProgress = false;
+        private volatile bool _captureSuspended = false;
+        private volatile bool _captureToggleInProgress = false;
         public bool CaptureEnabled { get; private set; } = false;
 
         private List<HyperionTask> _hyperionTasks = new List<HyperionTask>();
@@ -92,6 +110,7 @@ namespace HyperionScreenCap
             // Register various event handlers
             SystemEvents.PowerModeChanged += PowerModeChanged;
             SystemEvents.SessionSwitch += SessionSwitched;
+            SystemEvents.DisplaySettingsChanged += DisplaySettingsChanged;
         }
 
         public void Init(bool reInit = false, bool forceOn = false)
@@ -243,7 +262,10 @@ namespace HyperionScreenCap
 
         private void EnableCapture()
         {
-            _hyperionTasks.Clear();
+            lock ( _hyperionTasks )
+            {
+                _hyperionTasks.Clear();
+            }
 
             if (!SettingsManager.HyperionTaskConfigurations.Exists(config => config.Enabled))
             {
@@ -260,7 +282,10 @@ namespace HyperionScreenCap
                 {
                     HyperionTask hyperionTask = new HyperionTask(configuration, _notificationUtils);
                     hyperionTask.EnableCapture();
-                    _hyperionTasks.Add(hyperionTask);
+                    lock ( _hyperionTasks )
+                    {
+                        _hyperionTasks.Add(hyperionTask);
+                    }
                 } else
                 {
                     LOG.Info($"Capture task with ID {configuration.Id} is disabled. Skipping.");
@@ -274,20 +299,44 @@ namespace HyperionScreenCap
         private void DisableCapture()
         {
             LOG.Info($"Disabling {_hyperionTasks.Count} screen capture(s)");
-            foreach ( HyperionTask task in _hyperionTasks )
+            List<HyperionTask> tasks = GetHyperionTasksSnapshot();
+            foreach ( HyperionTask task in tasks )
             {
                 task.DisableCapture();
             }
             CaptureEnabled = false;
-            Thread.Sleep(SettingsManager.CaptureInterval + AppConstants.CAPTURE_FAILED_COOLDOWN_MILLIS + 1000);
-            LOG.Info($"Disabled {_hyperionTasks.Count} screen capture(s)");
+            // Wait for the threads to release the screens and clear their priority on the servers
+            var stopWatch = System.Diagnostics.Stopwatch.StartNew();
+            foreach ( HyperionTask task in tasks )
+            {
+                int remaining = AppConstants.CAPTURE_STOP_TIMEOUT_MILLIS - (int) stopWatch.ElapsedMilliseconds;
+                if ( !task.WaitForStop(remaining) )
+                    LOG.Warn($"{task} did not stop within {AppConstants.CAPTURE_STOP_TIMEOUT_MILLIS} ms");
+            }
+            LOG.Info($"Disabled {tasks.Count} screen capture(s)");
+        }
+
+        private List<HyperionTask> GetHyperionTasksSnapshot()
+        {
+            lock ( _hyperionTasks )
+            {
+                return new List<HyperionTask>(_hyperionTasks);
+            }
+        }
+
+        private void RequestReinitAllTasks()
+        {
+            foreach ( HyperionTask task in GetHyperionTasksSnapshot() )
+            {
+                task.RequestReinit();
+            }
         }
 
         private void DisableCaptureOnFailure()
         {
             while ( CaptureEnabled )
             {
-                foreach ( HyperionTask task in _hyperionTasks )
+                foreach ( HyperionTask task in GetHyperionTasksSnapshot() )
                 {
                     if ( !task.CaptureEnabled )
                     {
@@ -325,6 +374,12 @@ namespace HyperionScreenCap
             // Unregister various event handlers
             SystemEvents.PowerModeChanged -= PowerModeChanged;
             SystemEvents.SessionSwitch -= SessionSwitched;
+            SystemEvents.DisplaySettingsChanged -= DisplaySettingsChanged;
+            if ( _displayStateNotification != IntPtr.Zero )
+            {
+                UnregisterPowerSettingNotification(_displayStateNotification);
+                _displayStateNotification = IntPtr.Zero;
+            }
             // Clear tray icon on close
             if ( _trayIcon != null )
             {
@@ -353,40 +408,73 @@ namespace HyperionScreenCap
 
         #region PowerMode & SessionSwitch Events
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // Notifies when the monitors are turned off / on without the system going to sleep
+            _displayStateNotification = RegisterPowerSettingNotification(Handle, ref GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+            if ( _displayStateNotification == IntPtr.Zero )
+                LOG.Warn($"Unable to register for display state notifications, error {Marshal.GetLastWin32Error()}");
+        }
+
         private void PowerModeChanged(object sender, PowerModeChangedEventArgs powerMode)
         {
-            if ( !SettingsManager.PauseOnSystemSuspend )
-                return;
-
-            LOG.Info($"Applying Power Mode: {powerMode.Mode}");
+            LOG.Info($"Power Mode changed: {powerMode.Mode}");
             switch ( powerMode.Mode )
             {
                 case PowerModes.Resume:
-                    ResumeCapture();
+                    if ( SettingsManager.PauseOnSystemSuspend )
+                        ResumeCapture();
+                    else
+                        RequestReinitAllTasks(); // The capture objects don't survive a sleep
                     break;
 
                 case PowerModes.Suspend:
-                    SuspendCapture();
+                    if ( SettingsManager.PauseOnSystemSuspend )
+                        SuspendCapture();
                     break;
             }
         }
 
         private void SessionSwitched(object sender, SessionSwitchEventArgs switchEvent)
         {
-            if ( !SettingsManager.PauseOnUserSwitch )
-                return;
-
-            LOG.Info($"Applying Session Switch Event: {switchEvent.Reason}");
+            LOG.Info($"Session Switch Event: {switchEvent.Reason}");
             switch ( switchEvent.Reason )
             {
                 case SessionSwitchReason.SessionUnlock:
-                    ResumeCapture();
+                case SessionSwitchReason.ConsoleConnect:
+                    if ( SettingsManager.PauseOnUserSwitch )
+                        ResumeCapture();
+                    else
+                        RequestReinitAllTasks();
                     break;
 
                 case SessionSwitchReason.SessionLock:
-                    SuspendCapture();
+                case SessionSwitchReason.ConsoleDisconnect:
+                    if ( SettingsManager.PauseOnUserSwitch )
+                        SuspendCapture();
                     break;
             }
+        }
+
+        private void DisplaySettingsChanged(object sender, EventArgs e)
+        {
+            // Resolution change, monitor plugged / unplugged, exclusive fullscreen switch...
+            // Monitors may have been renumbered: re-resolve them.
+            LOG.Info("Display settings changed");
+            RequestReinitAllTasks();
+        }
+
+        private void DisplayStateChanged(uint state)
+        {
+            // 0 = off, 1 = on, 2 = dimmed
+            LOG.Info($"Display state changed: {state}");
+            if ( !SettingsManager.PauseOnSystemSuspend )
+                return;
+            if ( state == 0 )
+                SuspendCapture();
+            else if ( state == 1 )
+                ResumeCapture();
         }
 
         protected override void WndProc(ref Message m)
@@ -398,28 +486,65 @@ namespace HyperionScreenCap
                 ToggleCapture(CaptureCommand.OFF, false, false);
                 ShutdownBlockReasonDestroy(this.Handle);
             }
+            else if ( m.Msg == WM_POWERBROADCAST && m.WParam.ToInt64() == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero )
+            {
+                var setting = (POWERBROADCAST_SETTING) Marshal.PtrToStructure(m.LParam, typeof(POWERBROADCAST_SETTING));
+                if ( setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE )
+                    DisplayStateChanged(setting.Data);
+            }
             base.WndProc(ref m);
+        }
+
+        /// <summary>
+        /// Waits until no capture toggle is running. Never call it from the UI thread:
+        /// the toggle itself needs the UI thread.
+        /// </summary>
+        private void WaitForToggleCompletion()
+        {
+            var stopWatch = System.Diagnostics.Stopwatch.StartNew();
+            while ( _captureToggleInProgress && stopWatch.ElapsedMilliseconds < AppConstants.CAPTURE_STOP_TIMEOUT_MILLIS * 3 )
+            {
+                Thread.Sleep(100);
+            }
         }
 
         private void ResumeCapture()
         {
-            if ( _captureSuspended )
+            if ( !_captureSuspended )
             {
-                LOG.Info("Capture was suspended. Resuming capture.");
-                _captureSuspended = false;
-                Thread.Sleep(AppConstants.CAPTURE_RESUME_GRACE_MILLIS);
-                ToggleCapture(CaptureCommand.ON);
+                // Capture was not paused by us, but whatever is running must re-acquire the screens
+                if ( CaptureEnabled )
+                    RequestReinitAllTasks();
+                return;
             }
+
+            LOG.Info("Capture was suspended. Resuming capture.");
+            _captureSuspended = false;
+            // Runs in the background: these events are raised on the UI thread
+            new Thread(() =>
+            {
+                Thread.Sleep(AppConstants.CAPTURE_RESUME_GRACE_MILLIS);
+                WaitForToggleCompletion();
+                // Suspended again during the grace period, or already running
+                if ( _captureSuspended || CaptureEnabled )
+                    return;
+                ToggleCapture(CaptureCommand.ON);
+            }) { IsBackground = true, Name = "Resume capture" }.Start();
         }
 
         private void SuspendCapture()
         {
-            if ( CaptureEnabled )
+            if ( !CaptureEnabled || _captureSuspended )
+                return;
+
+            LOG.Info("Capture running. Suspending capture");
+            _captureSuspended = true;
+            new Thread(() =>
             {
-                LOG.Info("Capture running. Suspending capture");
-                _captureSuspended = true;
-                ToggleCapture(CaptureCommand.OFF);
-            }
+                WaitForToggleCompletion();
+                if ( _captureSuspended && CaptureEnabled )
+                    ToggleCapture(CaptureCommand.OFF);
+            }) { IsBackground = true, Name = "Suspend capture" }.Start();
         }
 
         #endregion
